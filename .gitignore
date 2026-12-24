@@ -1,0 +1,17 @@
+# Build artifacts
+/target
+
+# Local runtime & test data
+/data
+/test-data
+*.sock
+state.json
+vapid.json
+
+# Editor and OS files
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

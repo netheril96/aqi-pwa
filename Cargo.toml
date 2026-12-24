@@ -1,0 +1,28 @@
+[package]
+name = "aqi-pwa"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Personal Simplified Chinese AQI PWA and iOS Declarative Web Push backend"
+publish = false
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+wildcard_enum_match_arm = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+lossy_float_literal = "warn"
+rest_pat_in_fully_bound_structs = "warn"
