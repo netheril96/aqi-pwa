@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use futures_util::stream::{self, StreamExt};
@@ -23,6 +24,43 @@ use crate::store::StateManager;
 pub const DEFAULT_DISPLAY_LOCATION_NAME: &str = "家";
 /// Maximum concurrent outbound Web Push HTTP requests during fan-out.
 pub const MAX_CONCURRENT_PUSHES: usize = 8;
+/// Maximum additive random jitter applied between periodic polls (5 minutes).
+pub const MAX_POLL_JITTER: Duration = Duration::from_secs(5 * 60);
+
+/// Random jitter source seam for periodic polling delays.
+pub trait JitterSource: Send + Sync {
+    /// Sample a jitter duration in `0..=max_jitter`.
+    fn next_jitter(&self, max_jitter: Duration) -> Duration;
+}
+
+/// Production [`JitterSource`] backed by OS CSPRNG with unbiased rejection sampling.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OsJitterSource;
+
+impl JitterSource for OsJitterSource {
+    fn next_jitter(&self, max_jitter: Duration) -> Duration {
+        let max_millis = u64::try_from(max_jitter.as_millis()).unwrap_or(u64::MAX);
+        if max_millis == 0 {
+            return Duration::ZERO;
+        }
+        Duration::from_millis(sample_uniform_inclusive(max_millis))
+    }
+}
+
+fn sample_uniform_inclusive(max_inclusive: u64) -> u64 {
+    use p256::elliptic_curve::rand_core::{OsRng, RngCore};
+
+    let Some(range) = max_inclusive.checked_add(1) else {
+        return OsRng.next_u64();
+    };
+    let zone = u64::MAX - (u64::MAX % range);
+    loop {
+        let candidate = OsRng.next_u64();
+        if candidate < zone {
+            return candidate % range;
+        }
+    }
+}
 
 /// Immutable snapshot of the poller's latest reading, poll status, and notified level.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,7 +76,8 @@ pub struct PollSnapshot {
 }
 
 impl PollSnapshot {
-    /// Return `true` when the latest poll failed or the last reading is older than `2 * poll_interval`.
+    /// Return `true` when the latest poll failed or the last reading is older than
+    /// `2 * poll_interval + MAX_POLL_JITTER`.
     ///
     /// Backward wall-clock jumps (`now_utc <= reading.fetched_at`) are treated as `0` elapsed.
     #[must_use]
@@ -53,8 +92,13 @@ impl PollSnapshot {
         if elapsed <= TimeDelta::zero() {
             return false;
         }
-        let threshold_secs =
-            i64::try_from(poll_interval.as_secs().saturating_mul(2)).unwrap_or(i64::MAX);
+        let threshold_secs = i64::try_from(
+            poll_interval
+                .as_secs()
+                .saturating_mul(2)
+                .saturating_add(MAX_POLL_JITTER.as_secs()),
+        )
+        .unwrap_or(i64::MAX);
         elapsed > TimeDelta::seconds(threshold_secs)
     }
 }
@@ -76,6 +120,7 @@ struct PollerInner {
     provider: Arc<dyn AqiProvider>,
     push_sender: Arc<dyn PushSender>,
     clock: Arc<dyn Clock>,
+    jitter_source: Arc<dyn JitterSource>,
     state: Arc<StateManager>,
     config: PollerConfig,
     latest: RwLock<PollSnapshot>,
@@ -119,13 +164,33 @@ pub struct Poller {
 }
 
 impl Poller {
-    /// Construct a [`Poller`], initializing its snapshot from persisted `StateManager` state.
+    /// Construct a [`Poller`] using [`OsJitterSource`], initializing its snapshot from persisted state.
     pub async fn new(
         provider: Arc<dyn AqiProvider>,
         push_sender: Arc<dyn PushSender>,
         clock: Arc<dyn Clock>,
         state: Arc<StateManager>,
         config: PollerConfig,
+    ) -> Self {
+        Self::with_jitter_source(
+            provider,
+            push_sender,
+            clock,
+            state,
+            config,
+            Arc::new(OsJitterSource),
+        )
+        .await
+    }
+
+    /// Construct a [`Poller`] with an explicit [`JitterSource`] (e.g. deterministic fake for tests).
+    pub async fn with_jitter_source(
+        provider: Arc<dyn AqiProvider>,
+        push_sender: Arc<dyn PushSender>,
+        clock: Arc<dyn Clock>,
+        state: Arc<StateManager>,
+        config: PollerConfig,
+        jitter_source: Arc<dyn JitterSource>,
     ) -> Self {
         let initial_level = state.last_notified_level().await;
         let initial_snapshot = PollSnapshot {
@@ -140,6 +205,7 @@ impl Poller {
                 provider,
                 push_sender,
                 clock,
+                jitter_source,
                 state,
                 config,
                 latest: RwLock::new(initial_snapshot),
@@ -205,7 +271,8 @@ impl Poller {
         self.latest_snapshot().await
     }
 
-    /// Run the startup poll and periodic ticker until `shutdown` transitions to `true` or closes.
+    /// Run the startup poll immediately, then sleep `poll_interval + random(0..=5m)` between polls
+    /// until `shutdown` transitions to `true` or closes.
     pub async fn run_loop(&self, mut shutdown: watch::Receiver<bool>) {
         if *shutdown.borrow() {
             return;
@@ -217,16 +284,23 @@ impl Poller {
             _ = self.poll_coalesced() => {}
         }
 
-        let mut ticker = tokio::time::interval(self.inner.config.poll_interval.as_duration());
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Consume the immediate tick since the startup poll already executed.
-        ticker.tick().await;
-
         loop {
+            let jitter = self
+                .inner
+                .jitter_source
+                .next_jitter(MAX_POLL_JITTER)
+                .min(MAX_POLL_JITTER);
+            let wait_duration = self
+                .inner
+                .config
+                .poll_interval
+                .as_duration()
+                .saturating_add(jitter);
+
             tokio::select! {
                 biased;
                 () = wait_for_shutdown(&mut shutdown) => break,
-                _ = ticker.tick() => {
+                () = tokio::time::sleep(wait_duration) => {
                     tokio::select! {
                         biased;
                         () = wait_for_shutdown(&mut shutdown) => break,
@@ -966,14 +1040,20 @@ mod tests {
         assert_eq!(s1.last_error, None);
         assert_eq!(sender.take_sent().len(), 1);
 
-        // Exact stale boundaries (poll_interval = 15m => 2*interval = 1800s):
+        // Exact stale boundaries (poll_interval = 15m, MAX_POLL_JITTER = 5m => 2*900 + 300 = 2100s):
         let interval = PollInterval::parse("15m").expect("15m");
         // Backward wall-clock jump (now < fetched_at) -> not stale.
         assert!(!s1.is_stale(t1 - TimeDelta::seconds(60), interval));
-        // Exact 2 * interval -> not stale.
-        assert!(!s1.is_stale(t1 + TimeDelta::seconds(1_800), interval));
-        // 2 * interval + 1s -> stale.
-        assert!(s1.is_stale(t1 + TimeDelta::seconds(1_801), interval));
+        // Exact 2 * interval + MAX_POLL_JITTER -> not stale.
+        assert!(!s1.is_stale(t1 + TimeDelta::seconds(2_100), interval));
+        // 2 * interval + MAX_POLL_JITTER + 1s -> stale.
+        assert!(s1.is_stale(t1 + TimeDelta::seconds(2_101), interval));
+
+        // 1m poll_interval + max 5m jitter = 6m (360s) must NOT be flagged stale (threshold = 420s).
+        let one_min = PollInterval::parse("1m").expect("1m");
+        assert!(!s1.is_stale(t1 + TimeDelta::seconds(360), one_min));
+        assert!(!s1.is_stale(t1 + TimeDelta::seconds(420), one_min));
+        assert!(s1.is_stale(t1 + TimeDelta::seconds(421), one_min));
 
         // Second poll fails -> preserves last reading, sets last_error, stale=true,
         // does NOT alter last_notified_level or send false drop alert.
@@ -1137,5 +1217,131 @@ mod tests {
         tx_b.send(true).expect("send shutdown");
         loop_handle.await.expect("run_loop exited cleanly");
         assert_eq!(provider_b.fetch_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn os_jitter_source_bounds_zero_and_spread() {
+        use std::collections::HashSet;
+
+        let source = OsJitterSource;
+        assert_eq!(source.next_jitter(Duration::ZERO), Duration::ZERO);
+
+        let mut distinct = HashSet::new();
+        for _ in 0..64 {
+            let sample = source.next_jitter(MAX_POLL_JITTER);
+            assert!(
+                sample <= MAX_POLL_JITTER,
+                "sampled jitter {sample:?} exceeded MAX_POLL_JITTER"
+            );
+            distinct.insert(sample);
+        }
+        assert!(
+            distinct.len() > 1,
+            "expected non-constant jitter spread across 64 samples"
+        );
+    }
+
+    struct FakeJitterSource(StdMutex<VecDeque<Duration>>);
+
+    impl FakeJitterSource {
+        fn new(values: Vec<Duration>) -> Self {
+            Self(StdMutex::new(values.into()))
+        }
+    }
+
+    impl JitterSource for FakeJitterSource {
+        fn next_jitter(&self, _max_jitter: Duration) -> Duration {
+            self.0
+                .lock()
+                .expect("jitter lock")
+                .pop_front()
+                .unwrap_or(Duration::ZERO)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_loop_applies_additive_clamped_jitter_and_exits_mid_sleep() {
+        let tmp = TempDir::new().expect("tempdir");
+        let state = Arc::new(
+            StateManager::load_or_init(tmp.path().to_path_buf(), AlertTier::Usg)
+                .await
+                .expect("state"),
+        );
+        let now = utc(2026, 6, 1, 12, 0);
+        let fetched = Arc::new(Notify::new());
+        let provider = Arc::new(NotifyingProvider {
+            polled: Arc::clone(&fetched),
+            fetch_count: AtomicUsize::new(0),
+            fetched_at: now,
+        });
+
+        let mut cfg = base_config(&[], chrono_tz::UTC);
+        cfg.poll_interval = PollInterval::parse("60s").expect("60s");
+
+        // Sequence: 120s, 300s (max), 999s (must clamp to 300s), 60s (interrupted mid-sleep).
+        let jitter = Arc::new(FakeJitterSource::new(vec![
+            Duration::from_secs(120),
+            Duration::from_secs(300),
+            Duration::from_secs(999),
+            Duration::from_secs(60),
+        ]));
+
+        let poller = Poller::with_jitter_source(
+            Arc::clone(&provider) as Arc<dyn AqiProvider>,
+            Arc::new(FakePushSender::new()),
+            Arc::new(FakeClock::new(now)),
+            state,
+            cfg,
+            jitter,
+        )
+        .await;
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let loop_handle = tokio::spawn(async move { poller.run_loop(shutdown_rx).await });
+
+        // Poll 1 runs immediately at t = 0.
+        fetched.notified().await;
+        assert_eq!(provider.fetch_count.load(Ordering::SeqCst), 1);
+
+        // Must NOT fire at t = 60s (poll_interval) or t = 179s (60s + 120s - 1s).
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(provider.fetch_count.load(Ordering::SeqCst), 1);
+
+        tokio::time::advance(Duration::from_secs(119)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(provider.fetch_count.load(Ordering::SeqCst), 1);
+
+        // Poll 2 fires at exact t = 180s (60s + 120s).
+        tokio::time::advance(Duration::from_secs(1)).await;
+        fetched.notified().await;
+        assert_eq!(provider.fetch_count.load(Ordering::SeqCst), 2);
+
+        // Next jitter = 300s => wait = 360s. Must NOT fire after 359s.
+        tokio::time::advance(Duration::from_secs(359)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(provider.fetch_count.load(Ordering::SeqCst), 2);
+
+        // Poll 3 fires at +360s.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        fetched.notified().await;
+        assert_eq!(provider.fetch_count.load(Ordering::SeqCst), 3);
+
+        // Next fake jitter = 999s => clamped to MAX_POLL_JITTER (300s) => wait = 360s.
+        tokio::time::advance(Duration::from_secs(359)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(provider.fetch_count.load(Ordering::SeqCst), 3);
+
+        // Poll 4 fires at +360s (proving clamping to MAX_POLL_JITTER).
+        tokio::time::advance(Duration::from_secs(1)).await;
+        fetched.notified().await;
+        assert_eq!(provider.fetch_count.load(Ordering::SeqCst), 4);
+
+        // Advance partially into next sleep (30s of 120s), then trigger shutdown mid-sleep.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::task::yield_now().await;
+        shutdown_tx.send(true).expect("shutdown");
+        loop_handle.await.expect("run_loop exits cleanly mid-sleep");
+        assert_eq!(provider.fetch_count.load(Ordering::SeqCst), 4);
     }
 }

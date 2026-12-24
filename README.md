@@ -25,7 +25,7 @@ A self-contained Rust backend and embedded Simplified Chinese (简体中文) Pro
 | `--aqicn-token <TOKEN>` | Yes | — | AQICN API token (redacted from logs and API errors). |
 | `--location <TARGET>` | Yes | — | `@<station-id>`, `geo:<lat>;<lon>`, or validated city slug (e.g. `beijing`, `china/beijing`). |
 | `--location-name <NAME>` | No | Station name / `家` | Display label shown in the PWA and push notifications. |
-| `--poll-interval <DURATION>` | No | `15m` | Polling interval (`60s` to `7d`, e.g. `5m`, `15m`, `1h30m`). |
+| `--poll-interval <DURATION>` | No | `15m` | Base polling interval (`60s` to `7d`, e.g. `5m`, `15m`, `1h30m`). Periodic polls add a random `0–5m` jitter on top of this interval. |
 | `--min-alert-tier <N>` | No | `101` | Minimum alert threshold: `101`, `151`, `201`, or `301`. |
 | `--hysteresis <N>` | No | `10` | Downward AQI margin in `0..50` required before firing improvement/recovery alerts. |
 | `--quiet-hours <HH:MM-HH:MM>` | No | — | Quiet hours window `[start, end)` (supports overnight wrap like `22:30-07:00`). Can be repeated or comma-separated for multiple windows (e.g. `22:30-07:00,12:30-14:00`); combined coverage must be `< 24h`. Requires explicit `--tz`. |
