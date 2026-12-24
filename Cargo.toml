@@ -7,6 +7,10 @@ description = "Personal Simplified Chinese AQI PWA and iOS Declarative Web Push 
 publish = false
 
 [dependencies]
+chrono-tz = "0.10"
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
+url = "2"
 
 [lints.rust]
 unsafe_code = "forbid"
