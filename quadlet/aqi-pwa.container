@@ -6,23 +6,24 @@ Wants=network-online.target
 [Container]
 Image=localhost/aqi-pwa:local
 ContainerName=aqi-pwa
+User=10002:10002
 DropCapability=ALL
 NoNewPrivileges=true
 ReadOnly=true
 PidsLimit=256
 
-# Persistent VAPID keys and push subscriptions (named volume preserves 10001:10001 ownership)
-Volume=aqi-pwa-data:/data
+# Persistent VAPID keys and push subscriptions (:U adjusts ownership for User=10002:10002)
+Volume=aqi-pwa-data:/data:U
 
 # Default: TCP on loopback (for a host reverse proxy)
 PublishPort=127.0.0.1:8080:8080
 
 # Unix domain socket alternative (comment out PublishPort above and uncomment one option below):
-# Option A — Shared Podman named volume between containers (preserves 10001:10001 ownership):
-# Volume=aqi-pwa-socket:/run/aqi
+# Option A — Shared Podman named volume between containers:
+# Volume=aqi-pwa-socket:/run/aqi:U
 #
 # Option B — Host runtime bind mount for a host reverse proxy:
-# Volume=%t/aqi-pwa:/run/aqi:Z
+# Volume=%t/aqi-pwa:/run/aqi:Z,U
 
 # Strictly CLI-only flags (no environment variables; --tz uses embedded chrono-tz database)
 Exec=--aqicn-token=REPLACE_WITH_YOUR_AQICN_TOKEN \
@@ -41,7 +42,7 @@ Exec=--aqicn-token=REPLACE_WITH_YOUR_AQICN_TOKEN \
 
 [Service]
 # Uncomment for Unix socket Option B (host runtime bind mount):
-# ExecStartPre=/usr/bin/mkdir -p %t/aqi-pwa
+# ExecStartPre=/usr/bin/mkdir -p -m 0755 %t/aqi-pwa
 Restart=on-failure
 RestartSec=5
 TimeoutStartSec=60
