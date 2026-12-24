@@ -7,12 +7,16 @@ description = "Personal Simplified Chinese AQI PWA and iOS Declarative Web Push 
 publish = false
 
 [dependencies]
+async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 chrono-tz = "0.10"
 clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
-url = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
+url = { version = "2", features = ["serde"] }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -9,6 +9,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{Hysteresis, MinAlertTier, QuietHours};
 
+/// Wall-clock seam for deterministic testing of timestamps and quiet hours.
+pub trait Clock: Send + Sync {
+    /// Return the current UTC timestamp.
+    fn now_utc(&self) -> DateTime<Utc>;
+}
+
+/// Production [`Clock`] backed by [`Utc::now`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_utc(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+}
+
 /// Alert-eligible US EPA AQI tier (reusing [`MinAlertTier`] as the single source of truth).
 pub type AlertTier = MinAlertTier;
 
