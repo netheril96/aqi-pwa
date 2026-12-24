@@ -14,7 +14,7 @@ A self-contained Rust backend and embedded Simplified Chinese (简体中文) Pro
   - `201–300`: `🟣 重度污染`
   - `301+`: `🟤 严重污染`
   - Immediate notification when worsening into a higher alert tier; asymmetric downward hysteresis prevents boundary flapping while always reporting the exact US EPA tier for the current AQI.
-- **Embedded IANA Timezone Database (`chrono-tz`)**: Quiet hours (`--quiet-hours` + `--tz`) support overnight windows and DST rules without mounting host `/etc/localtime` or installing `tzdata`.
+- **Embedded IANA Timezone Database (`chrono-tz`)**: Quiet hours (`--quiet-hours` + `--tz`) support multiple windows (repeatable or comma-separated, e.g. overnight + midday nap) and DST rules without mounting host `/etc/localtime` or installing `tzdata`.
 - **iOS Declarative Web Push (Safari 18.5+, No Service Worker)**: Encrypts RFC 8291 (`aes128gcm`) payloads signed with auto-generated P-256 VAPID keys (`<data-dir>/vapid.json`, mode `0600`) and sends `Content-Type: application/notification+json` with top-level `"web_push": 8030` and integer `"app_badge"`.
 - **Flexible Transport**: Supports TCP (`HOST:PORT`) or Unix domain socket (`unix:/path/to/aqi.sock`) behind an mTLS-terminating reverse proxy.
 
@@ -28,7 +28,7 @@ A self-contained Rust backend and embedded Simplified Chinese (简体中文) Pro
 | `--poll-interval <DURATION>` | No | `15m` | Polling interval (`60s` to `7d`, e.g. `5m`, `15m`, `1h30m`). |
 | `--min-alert-tier <N>` | No | `101` | Minimum alert threshold: `101`, `151`, `201`, or `301`. |
 | `--hysteresis <N>` | No | `10` | Downward AQI margin in `0..50` required before firing improvement/recovery alerts. |
-| `--quiet-hours <HH:MM-HH:MM>` | No | — | Quiet hours window `[start, end)` (supports overnight wrap like `22:30-07:00`). Requires explicit `--tz`. |
+| `--quiet-hours <HH:MM-HH:MM>` | No | — | Quiet hours window `[start, end)` (supports overnight wrap like `22:30-07:00`). Can be repeated or comma-separated for multiple windows (e.g. `22:30-07:00,12:30-14:00`); combined coverage must be `< 24h`. Requires explicit `--tz`. |
 | `--tz <IANA_TZ>` | Conditional | `UTC` | IANA timezone (e.g. `Asia/Shanghai`, `America/Los_Angeles`). Required when `--quiet-hours` is set. |
 | `--public-url <HTTPS_URL>` | Yes | — | Public HTTPS URL of the PWA used for Declarative Web Push `navigate`. |
 | `--vapid-subject <URI>` | No | Origin of `--public-url` | VAPID `sub` claim (`mailto:` or `https://` URL). |
@@ -60,7 +60,7 @@ podman run -d --name aqi-pwa \
   --poll-interval=15m \
   --min-alert-tier=101 \
   --hysteresis=10 \
-  --quiet-hours=22:30-07:00 \
+  --quiet-hours=22:30-07:00,12:30-14:00 \
   --tz=Asia/Shanghai \
   --public-url=https://aqi.example.com/ \
   --data-dir=/data \

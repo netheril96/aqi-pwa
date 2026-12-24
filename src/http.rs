@@ -223,7 +223,7 @@ struct AlertConfigResponse {
     min_alert_tier: u16,
     min_alert_tier_label: &'static str,
     hysteresis: u16,
-    quiet_hours: Option<String>,
+    quiet_hours: Vec<String>,
     tz: String,
     in_quiet_hours: bool,
 }
@@ -261,7 +261,7 @@ fn build_status_response(app: &HttpAppState, snapshot: &PollSnapshot) -> StatusR
             min_alert_tier: policy.min_alert_tier.min_aqi(),
             min_alert_tier_label: min_tier.label_zh(),
             hysteresis: policy.hysteresis.value(),
-            quiet_hours: policy.quiet_hours.map(|qh| qh.to_string()),
+            quiet_hours: policy.quiet_hours.to_strings(),
             tz: policy.tz.name().to_owned(),
             in_quiet_hours: policy.is_quiet(now),
         },
@@ -481,7 +481,7 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::aqicn::{AqiFetchError, AqiProvider};
-    use crate::config::{Hysteresis, LocationName, MinAlertTier, PollInterval, QuietHours};
+    use crate::config::{Hysteresis, LocationName, MinAlertTier, PollInterval, QuietSchedule};
     use crate::domain::{AlertPolicy, AlertTier};
     use crate::poller::PollerConfig;
     use crate::push::VapidKeyPair;
@@ -557,9 +557,10 @@ mod tests {
         (p256dh, auth)
     }
 
-    async fn make_app(
+    async fn make_app_with_quiet(
         provider_responses: Vec<Result<AqiReading, AqiFetchError>>,
         push_outcomes: Vec<PushOutcome>,
+        quiet_hours: QuietSchedule,
     ) -> (Router, Arc<StateManager>, Arc<RecordingPushSender>, TempDir) {
         let tmp = TempDir::new().expect("tempdir");
         let state = Arc::new(
@@ -583,7 +584,7 @@ mod tests {
                 policy: AlertPolicy {
                     min_alert_tier: MinAlertTier::Usg,
                     hysteresis: Hysteresis::default(),
-                    quiet_hours: Some(QuietHours::parse("22:30-07:00").expect("qh")),
+                    quiet_hours,
                     tz: chrono_tz::Asia::Shanghai,
                 },
                 poll_interval: PollInterval::parse("15m").expect("15m"),
@@ -602,6 +603,15 @@ mod tests {
             public_url,
         });
         (router, state, push_sender, tmp)
+    }
+
+    async fn make_app(
+        provider_responses: Vec<Result<AqiReading, AqiFetchError>>,
+        push_outcomes: Vec<PushOutcome>,
+    ) -> (Router, Arc<StateManager>, Arc<RecordingPushSender>, TempDir) {
+        let quiet_hours =
+            QuietSchedule::parse_cli_values(["22:30-07:00", "12:30-14:00"]).expect("qh");
+        make_app_with_quiet(provider_responses, push_outcomes, quiet_hours).await
     }
 
     async fn read_json(resp: Response) -> Value {
@@ -679,7 +689,10 @@ mod tests {
         assert_eq!(body["poll_status"]["stale"], false);
         assert_eq!(body["alert_config"]["min_alert_tier"], 101);
         assert_eq!(body["alert_config"]["min_alert_tier_label"], "轻度污染");
-        assert_eq!(body["alert_config"]["quiet_hours"], "22:30-07:00");
+        assert_eq!(
+            body["alert_config"]["quiet_hours"],
+            serde_json::json!(["22:30-07:00", "12:30-14:00"])
+        );
         assert_eq!(body["alert_config"]["tz"], "Asia/Shanghai");
 
         // 2. POST /api/refresh populates reading.
@@ -736,6 +749,25 @@ mod tests {
             .await
             .expect("resp");
         assert_eq!(healthz.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn status_serializes_empty_quiet_hours_as_empty_array() {
+        let (empty_router, _, _, _tmp_empty) =
+            make_app_with_quiet(vec![], vec![], QuietSchedule::empty()).await;
+        let empty_resp = empty_router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/status")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(empty_resp.status(), StatusCode::OK);
+        let empty_body = read_json(empty_resp).await;
+        assert_eq!(empty_body["alert_config"]["quiet_hours"], serde_json::json!([]));
+        assert_eq!(empty_body["alert_config"]["in_quiet_hours"], false);
     }
 
     async fn send_json(router: &Router, method: &str, uri: &str, body: Vec<u8>) -> Response {

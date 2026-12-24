@@ -18,7 +18,9 @@ services:
       - "--poll-interval=15m"
       - "--min-alert-tier=101"
       - "--hysteresis=10"
+      # Quiet hours can be repeated or comma-separated for multiple windows (e.g. night + midday nap):
       - "--quiet-hours=22:30-07:00"
+      # - "--quiet-hours=12:30-14:00"
       - "--tz=Asia/Shanghai"
       - "--public-url=https://aqi.example.com/"
       - "--data-dir=/data"

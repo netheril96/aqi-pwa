@@ -259,11 +259,12 @@
       : "--";
     els.ruleHysteresis.textContent =
       typeof alertCfg.hysteresis === "number" ? `下降缓冲 ${alertCfg.hysteresis} 点` : "--";
-    if (alertCfg.quiet_hours) {
+    const quietList = Array.isArray(alertCfg.quiet_hours) ? alertCfg.quiet_hours : [];
+    if (quietList.length > 0) {
       const quietSuffix = alertCfg.in_quiet_hours ? "（当前免打扰）" : "";
-      els.ruleQuietHours.textContent = `${alertCfg.quiet_hours} (${alertCfg.tz || "UTC"})${quietSuffix}`;
+      els.ruleQuietHours.textContent = `${quietList.join("、")} (${alertCfg.tz || "UTC"})${quietSuffix}`;
     } else {
-      els.ruleQuietHours.textContent = `未开启 (${alertCfg.tz || "UTC"})`;
+      els.ruleQuietHours.textContent = "未设置";
     }
   }
 

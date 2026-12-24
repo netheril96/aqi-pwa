@@ -26,6 +26,7 @@ PublishPort=127.0.0.1:8080:8080
 # Volume=%t/aqi-pwa:/run/aqi:Z,U
 
 # Strictly CLI-only flags (no environment variables; --tz uses embedded chrono-tz database)
+# --quiet-hours can be repeated or comma-separated for multiple windows (e.g. --quiet-hours=22:30-07:00,12:30-14:00)
 Exec=--aqicn-token=REPLACE_WITH_YOUR_AQICN_TOKEN \
   --location=@1451 \
   --location-name=家 \

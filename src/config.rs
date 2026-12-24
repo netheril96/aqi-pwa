@@ -78,6 +78,9 @@ pub enum ConfigError {
     /// `--quiet-hours` was malformed or had `start == end`.
     #[error("invalid --quiet-hours '{0}': expected HH:MM-HH:MM with valid 24-hour times and start != end")]
     InvalidQuietHours(String),
+    /// Combined `--quiet-hours` windows cover all 24 hours of the day.
+    #[error("invalid --quiet-hours: combined windows cover the entire 24-hour day, suppressing all alerts")]
+    QuietHoursCoversFullDay,
     /// `--quiet-hours` was provided without an explicit `--tz`.
     #[error("--quiet-hours requires an explicit --tz <IANA_TZ> flag")]
     QuietHoursRequiresTz,
@@ -151,9 +154,9 @@ pub struct CliArgs {
     )]
     pub hysteresis: String,
 
-    /// Optional quiet hours window in `HH:MM-HH:MM` format (requires explicit `--tz`).
-    #[arg(long = "quiet-hours", value_name = "HH:MM-HH:MM")]
-    pub quiet_hours: Option<String>,
+    /// Optional quiet hours window(s) in `HH:MM-HH:MM` format (repeatable or comma-separated; requires explicit `--tz`).
+    #[arg(long = "quiet-hours", value_name = "HH:MM-HH:MM[,HH:MM-HH:MM...]")]
+    pub quiet_hours: Vec<String>,
 
     /// IANA timezone (defaults to `UTC`; required when `--quiet-hours` is specified).
     #[arg(long = "tz", value_name = "IANA_TZ")]
@@ -212,11 +215,8 @@ impl CliArgs {
         let poll_interval = PollInterval::parse(&self.poll_interval)?;
         let min_alert_tier = MinAlertTier::parse(&self.min_alert_tier)?;
         let hysteresis = Hysteresis::parse(&self.hysteresis)?;
-        let quiet_hours = match self.quiet_hours {
-            Some(raw) => Some(QuietHours::parse(&raw)?),
-            None => None,
-        };
-        let tz = match (quiet_hours.is_some(), self.tz) {
+        let quiet_hours = QuietSchedule::parse_cli_values(&self.quiet_hours)?;
+        let tz = match (!quiet_hours.is_empty(), self.tz) {
             (true, None) => return Err(ConfigError::QuietHoursRequiresTz),
             (false, None) => chrono_tz::UTC,
             (_, Some(raw_tz)) => raw_tz
@@ -263,8 +263,8 @@ pub struct AppConfig {
     pub min_alert_tier: MinAlertTier,
     /// Downward AQI hysteresis margin (`0..50`).
     pub hysteresis: Hysteresis,
-    /// Optional quiet hours window in local time (`--tz`).
-    pub quiet_hours: Option<QuietHours>,
+    /// Validated quiet hours schedule in local time (`--tz`).
+    pub quiet_hours: QuietSchedule,
     /// IANA timezone used for quiet hours.
     pub tz: Tz,
     /// Public HTTPS URL for Declarative Web Push `navigate`.
@@ -686,6 +686,89 @@ impl fmt::Display for QuietHours {
     }
 }
 
+/// Validated schedule of zero or more quiet hours windows covering less than 24 hours in total.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuietSchedule(Vec<QuietHours>);
+
+impl QuietSchedule {
+    /// Construct an empty quiet schedule (no quiet hours configured).
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Construct a validated [`QuietSchedule`] from [`QuietHours`] windows.
+    ///
+    /// Deduplicates exact duplicate windows while preserving order and rejects schedules
+    /// whose union covers all 1,440 minutes of the day.
+    pub fn from_windows(windows: impl IntoIterator<Item = QuietHours>) -> Result<Self, ConfigError> {
+        let mut deduped = Vec::new();
+        for window in windows {
+            if !deduped.contains(&window) {
+                deduped.push(window);
+            }
+        }
+
+        if covers_full_day(&deduped) {
+            return Err(ConfigError::QuietHoursCoversFullDay);
+        }
+
+        Ok(Self(deduped))
+    }
+
+    /// Parse raw CLI `--quiet-hours` values (supporting repeated flags and comma-separated lists).
+    pub fn parse_cli_values<I, S>(raw_values: I) -> Result<Self, ConfigError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut windows = Vec::new();
+        for raw in raw_values {
+            let s = raw.as_ref();
+            for part in s.split(',') {
+                if part.is_empty() {
+                    return Err(ConfigError::InvalidQuietHours(s.to_owned()));
+                }
+                windows.push(QuietHours::parse(part)?);
+            }
+        }
+        Self::from_windows(windows)
+    }
+
+    /// Return `true` if no quiet hours windows are configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Borrow the ordered, deduplicated quiet hours windows.
+    #[must_use]
+    pub fn windows(&self) -> &[QuietHours] {
+        &self.0
+    }
+
+    /// Return `true` if `minute_of_day` (`0..1440`) falls inside any configured window.
+    #[must_use]
+    pub fn contains_minute(&self, minute_of_day: u16) -> bool {
+        self.0
+            .iter()
+            .any(|window| window.contains_minute(minute_of_day))
+    }
+
+    /// Render configured windows as canonical `HH:MM-HH:MM` strings.
+    #[must_use]
+    pub fn to_strings(&self) -> Vec<String> {
+        self.0.iter().map(ToString::to_string).collect()
+    }
+}
+
+fn covers_full_day(windows: &[QuietHours]) -> bool {
+    if windows.is_empty() {
+        return false;
+    }
+    (0u16..1_440).all(|minute| windows.iter().any(|w| w.contains_minute(minute)))
+}
+
 fn parse_hhmm(raw: &str) -> Option<u16> {
     let bytes = raw.as_bytes();
     if bytes.len() != 5
@@ -915,7 +998,7 @@ mod tests {
         assert_eq!(cfg.min_alert_tier, MinAlertTier::Usg);
         assert_eq!(cfg.min_alert_tier.min_aqi(), 101);
         assert_eq!(cfg.hysteresis.value(), 10);
-        assert_eq!(cfg.quiet_hours, None);
+        assert!(cfg.quiet_hours.is_empty());
         assert_eq!(cfg.tz, chrono_tz::UTC);
         assert_eq!(cfg.public_url.as_str(), "https://aqi.example.com/app/");
         assert_eq!(cfg.vapid_subject.as_str(), "https://aqi.example.com");
@@ -974,10 +1057,7 @@ mod tests {
         assert_eq!(cfg.poll_interval.as_secs(), 5_400);
         assert_eq!(cfg.min_alert_tier, MinAlertTier::VeryUnhealthy);
         assert_eq!(cfg.hysteresis.value(), 15);
-        assert_eq!(
-            cfg.quiet_hours.map(|q| q.to_string()).as_deref(),
-            Some("22:30-07:00")
-        );
+        assert_eq!(cfg.quiet_hours.to_strings(), vec!["22:30-07:00"]);
         assert_eq!(cfg.tz, chrono_tz::Asia::Shanghai);
         assert_eq!(cfg.vapid_subject.as_str(), "mailto:family@example.com");
         assert_eq!(cfg.data_dir, PathBuf::from("/var/lib/aqi-pwa"));
@@ -1354,7 +1434,7 @@ mod tests {
         with_explicit_utc.extend(["--quiet-hours", "22:30-07:00", "--tz", "UTC"]);
         let utc_cfg = AppConfig::parse_from_iter(with_explicit_utc).expect("explicit UTC allowed");
         assert_eq!(utc_cfg.tz, chrono_tz::UTC);
-        assert_eq!(utc_cfg.quiet_hours, Some(overnight));
+        assert_eq!(utc_cfg.quiet_hours.windows(), &[overnight]);
 
         let mut bad_tz = base_args();
         bad_tz.extend(["--tz", "Mars/Olympus_Mons"]);
@@ -1362,6 +1442,103 @@ mod tests {
             AppConfig::parse_from_iter(bad_tz),
             Err(ConfigError::InvalidTimezone(_))
         ));
+    }
+
+    #[test]
+    fn validates_multiple_quiet_hours_repeated_comma_dedup_and_full_day_rejection() {
+        // Repeated flags + deduplication preserving order.
+        let mut repeated = base_args();
+        repeated.extend([
+            "--quiet-hours",
+            "22:30-07:00",
+            "--quiet-hours",
+            "12:30-14:00",
+            "--quiet-hours",
+            "22:30-07:00",
+            "--tz",
+            "Asia/Shanghai",
+        ]);
+        let cfg_rep = AppConfig::parse_from_iter(repeated).expect("repeated quiet hours");
+        assert_eq!(
+            cfg_rep.quiet_hours.to_strings(),
+            vec!["22:30-07:00", "12:30-14:00"]
+        );
+        assert!(!cfg_rep.quiet_hours.is_empty());
+        assert!(cfg_rep.quiet_hours.contains_minute(22 * 60 + 30));
+        assert!(cfg_rep.quiet_hours.contains_minute(13 * 60));
+        assert!(!cfg_rep.quiet_hours.contains_minute(14 * 60));
+
+        // Comma-separated list + mixed repeated flag.
+        let mut comma = base_args();
+        comma.extend([
+            "--quiet-hours=22:30-07:00,12:30-14:00",
+            "--quiet-hours=12:30-14:00,18:00-18:30",
+            "--tz",
+            "Asia/Shanghai",
+        ]);
+        let cfg_comma = AppConfig::parse_from_iter(comma).expect("comma quiet hours");
+        assert_eq!(
+            cfg_comma.quiet_hours.to_strings(),
+            vec!["22:30-07:00", "12:30-14:00", "18:00-18:30"]
+        );
+
+        // Multiple windows without --tz must fail fast.
+        let mut multi_no_tz = base_args();
+        multi_no_tz.extend(["--quiet-hours=22:30-07:00,12:30-14:00"]);
+        assert!(matches!(
+            AppConfig::parse_from_iter(multi_no_tz),
+            Err(ConfigError::QuietHoursRequiresTz)
+        ));
+
+        // Empty / leading / trailing / double commas must fail fast.
+        for bad in ["", "22:30-07:00,", ",12:30-14:00", "22:30-07:00,,12:30-14:00"] {
+            let mut args = base_args();
+            args.extend(["--quiet-hours", bad, "--tz", "UTC"]);
+            assert!(
+                matches!(
+                    AppConfig::parse_from_iter(args),
+                    Err(ConfigError::InvalidQuietHours(_))
+                ),
+                "expected InvalidQuietHours for {bad:?}"
+            );
+        }
+
+        // 2-window exact full-day coverage (00:00-12:00 + 12:00-00:00) must fail fast.
+        let mut full_two = base_args();
+        full_two.extend([
+            "--quiet-hours=00:00-12:00,12:00-00:00",
+            "--tz",
+            "UTC",
+        ]);
+        assert!(matches!(
+            AppConfig::parse_from_iter(full_two),
+            Err(ConfigError::QuietHoursCoversFullDay)
+        ));
+
+        // 3-window overlapping full-day coverage must fail fast.
+        let mut full_three = base_args();
+        full_three.extend([
+            "--quiet-hours=00:00-09:00",
+            "--quiet-hours=08:00-17:00",
+            "--quiet-hours=16:00-01:00",
+            "--tz",
+            "UTC",
+        ]);
+        assert!(matches!(
+            AppConfig::parse_from_iter(full_three),
+            Err(ConfigError::QuietHoursCoversFullDay)
+        ));
+
+        // Almost full day (1,439 / 1,440 minutes covered) is allowed.
+        let mut almost_full = base_args();
+        almost_full.extend([
+            "--quiet-hours=00:00-12:00,12:00-23:59",
+            "--tz",
+            "UTC",
+        ]);
+        let cfg_almost = AppConfig::parse_from_iter(almost_full).expect("1439 mins allowed");
+        assert!(cfg_almost.quiet_hours.contains_minute(1_438));
+        assert!(!cfg_almost.quiet_hours.contains_minute(1_439));
     }
 
     #[test]

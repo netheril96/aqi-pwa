@@ -416,7 +416,7 @@ mod tests {
     use tokio::sync::Notify;
 
     use crate::aqicn::{AqiFetchError, Pollutants};
-    use crate::config::{Hysteresis, MinAlertTier, QuietHours};
+    use crate::config::{Hysteresis, MinAlertTier, QuietSchedule};
     use crate::domain::{AlertTier, AqiValue, Pollutant};
     use crate::push::{AuthSecretB64, P256PublicKeyB64, PushEndpoint};
 
@@ -552,12 +552,12 @@ mod tests {
         }
     }
 
-    fn base_config(quiet_hours: Option<&str>, tz: chrono_tz::Tz) -> PollerConfig {
+    fn base_config(quiet_hours: &[&str], tz: chrono_tz::Tz) -> PollerConfig {
         PollerConfig {
             policy: AlertPolicy {
                 min_alert_tier: MinAlertTier::Usg,
                 hysteresis: Hysteresis::default(),
-                quiet_hours: quiet_hours.map(|s| QuietHours::parse(s).expect("qh")),
+                quiet_hours: QuietSchedule::parse_cli_values(quiet_hours).expect("qh"),
                 tz,
             },
             poll_interval: PollInterval::parse("15m").expect("15m"),
@@ -595,7 +595,7 @@ mod tests {
             Arc::clone(&sender) as Arc<dyn PushSender>,
             Arc::clone(&clock) as Arc<dyn Clock>,
             Arc::clone(&state),
-            base_config(None, chrono_tz::UTC),
+            base_config(&[], chrono_tz::UTC),
         )
         .await;
 
@@ -672,7 +672,7 @@ mod tests {
             Arc::clone(&sender) as Arc<dyn PushSender>,
             clock,
             Arc::clone(&state),
-            base_config(None, chrono_tz::UTC),
+            base_config(&[], chrono_tz::UTC),
         )
         .await;
 
@@ -725,7 +725,7 @@ mod tests {
             rotated_sender,
             Arc::new(FakeClock::new(t0)),
             Arc::clone(&state),
-            base_config(None, chrono_tz::UTC),
+            base_config(&[], chrono_tz::UTC),
         )
         .await;
 
@@ -805,7 +805,7 @@ mod tests {
             Arc::clone(&sender) as Arc<dyn PushSender>,
             Arc::clone(&clock) as Arc<dyn Clock>,
             Arc::clone(&state),
-            base_config(Some("22:30-07:00"), chrono_tz::Asia::Shanghai),
+            base_config(&["22:30-07:00"], chrono_tz::Asia::Shanghai),
         )
         .await;
 
@@ -833,6 +833,78 @@ mod tests {
         let sent = sender.take_sent();
         assert_eq!(sent.len(), 1);
         assert!(sent[0].payload.notification.title.contains("轻度污染 (AQI 135)"));
+    }
+
+    #[tokio::test]
+    async fn multiple_quiet_hours_suppress_midday_nap_catch_up_and_silent_recovery() {
+        let tmp = TempDir::new().expect("tempdir");
+        let state = Arc::new(
+            StateManager::load_or_init(tmp.path().to_path_buf(), AlertTier::Usg)
+                .await
+                .expect("state"),
+        );
+        state
+            .upsert_subscription(make_sub("https://web.push.apple.com/multi-qh", 10))
+            .await
+            .expect("sub");
+
+        // Quiet windows in Asia/Shanghai (UTC+8):
+        //   22:30-07:00 (14:30-23:00 UTC) and 12:30-14:00 (04:30-06:00 UTC).
+        let t_nap_spike_day1 = utc(2026, 6, 1, 5, 0); // 13:00 Shanghai (quiet)
+        let t_after_nap_high = utc(2026, 6, 1, 6, 0); // 14:00 Shanghai (awake -> catch-up)
+        let t_afternoon_clear = utc(2026, 6, 1, 8, 0); // 16:00 Shanghai (awake -> recovery)
+        let t_nap_spike_day2 = utc(2026, 6, 2, 5, 15); // 13:15 Shanghai (quiet)
+        let t_after_nap_clear = utc(2026, 6, 2, 6, 0); // 14:00 Shanghai (awake -> silent!)
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Ok(reading(140, None, t_nap_spike_day1)),
+            Ok(reading(138, None, t_after_nap_high)),
+            Ok(reading(70, None, t_afternoon_clear)),
+            Ok(reading(160, None, t_nap_spike_day2)),
+            Ok(reading(75, None, t_after_nap_clear)),
+        ]));
+        let sender = Arc::new(FakePushSender::new());
+        let clock = Arc::new(FakeClock::new(t_nap_spike_day1));
+
+        let poller = Poller::new(
+            provider,
+            Arc::clone(&sender) as Arc<dyn PushSender>,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            state,
+            base_config(&["22:30-07:00", "12:30-14:00"], chrono_tz::Asia::Shanghai),
+        )
+        .await;
+
+        // 1. Midday nap spike at 13:00 -> suppressed.
+        let s1 = poller.poll_coalesced().await;
+        assert_eq!(s1.last_notified_level, NotifiedLevel::BelowThreshold);
+        assert!(sender.take_sent().is_empty());
+
+        // 2. 14:00 exact end of midday nap while still elevated -> catch-up alert fires!
+        clock.set(t_after_nap_high);
+        let s2 = poller.poll_coalesced().await;
+        assert_eq!(s2.last_notified_level, NotifiedLevel::Alerted(AlertTier::Usg));
+        let sent2 = sender.take_sent();
+        assert_eq!(sent2.len(), 1);
+        assert!(sent2[0].payload.notification.title.contains("轻度污染 (AQI 138)"));
+
+        // 3. Recovers in afternoon -> recovery alert fires, resets to BelowThreshold.
+        clock.set(t_afternoon_clear);
+        let s3 = poller.poll_coalesced().await;
+        assert_eq!(s3.last_notified_level, NotifiedLevel::BelowThreshold);
+        assert_eq!(sender.take_sent().len(), 1);
+
+        // 4. Day 2 midday nap spike at 13:15 -> suppressed.
+        clock.set(t_nap_spike_day2);
+        let s4 = poller.poll_coalesced().await;
+        assert_eq!(s4.last_notified_level, NotifiedLevel::BelowThreshold);
+        assert!(sender.take_sent().is_empty());
+
+        // 5. Day 2 at 14:00 already cleared -> stays completely silent!
+        clock.set(t_after_nap_clear);
+        let s5 = poller.poll_coalesced().await;
+        assert_eq!(s5.last_notified_level, NotifiedLevel::BelowThreshold);
+        assert!(sender.take_sent().is_empty());
     }
 
     #[tokio::test]
@@ -868,7 +940,7 @@ mod tests {
         let sender = Arc::new(FakePushSender::new());
         let clock = Arc::new(FakeClock::new(t1));
 
-        let mut cfg = base_config(None, chrono_tz::UTC);
+        let mut cfg = base_config(&[], chrono_tz::UTC);
         cfg.policy.min_alert_tier = MinAlertTier::Unhealthy;
         let poller = Poller::new(
             provider,
@@ -963,7 +1035,7 @@ mod tests {
             Arc::clone(&sender) as Arc<dyn PushSender>,
             Arc::new(FakeClock::new(now)),
             state,
-            base_config(None, chrono_tz::UTC),
+            base_config(&[], chrono_tz::UTC),
         )
         .await;
 
@@ -1036,7 +1108,7 @@ mod tests {
             Arc::new(FakePushSender::new()),
             Arc::new(FakeClock::new(now)),
             Arc::clone(&state),
-            base_config(None, chrono_tz::UTC),
+            base_config(&[], chrono_tz::UTC),
         )
         .await;
         let (_tx_a, rx_a) = watch::channel(true);
@@ -1055,7 +1127,7 @@ mod tests {
             Arc::new(FakePushSender::new()),
             Arc::new(FakeClock::new(now)),
             state,
-            base_config(None, chrono_tz::UTC),
+            base_config(&[], chrono_tz::UTC),
         )
         .await;
         let (tx_b, rx_b) = watch::channel(false);

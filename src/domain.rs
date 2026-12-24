@@ -7,7 +7,7 @@ use chrono::{DateTime, Timelike, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Hysteresis, MinAlertTier, QuietHours};
+use crate::config::{Hysteresis, MinAlertTier, QuietSchedule};
 
 /// Wall-clock seam for deterministic testing of timestamps and quiet hours.
 pub trait Clock: Send + Sync {
@@ -304,28 +304,28 @@ impl NotifiedLevel {
 }
 
 /// Alert evaluation policy derived from validated CLI configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlertPolicy {
     /// Minimum alert-eligible tier threshold.
     pub min_alert_tier: MinAlertTier,
     /// Downward AQI hysteresis margin (`0..50`).
     pub hysteresis: Hysteresis,
-    /// Optional quiet hours window evaluated in `tz`.
-    pub quiet_hours: Option<QuietHours>,
+    /// Quiet hours schedule evaluated in `tz`.
+    pub quiet_hours: QuietSchedule,
     /// Embedded IANA timezone for quiet hours evaluation.
     pub tz: Tz,
 }
 
 impl AlertPolicy {
-    /// Return `true` if `now_utc` falls inside configured quiet hours in [`Self::tz`].
+    /// Return `true` if `now_utc` falls inside any configured quiet window in [`Self::tz`].
     #[must_use]
     pub fn is_quiet(&self, now_utc: DateTime<Utc>) -> bool {
-        let Some(quiet_hours) = self.quiet_hours else {
+        if self.quiet_hours.is_empty() {
             return false;
-        };
+        }
         let local = now_utc.with_timezone(&self.tz);
         let minute_of_day = u16::try_from(local.hour() * 60 + local.minute()).unwrap_or(0);
-        quiet_hours.contains_minute(minute_of_day)
+        self.quiet_hours.contains_minute(minute_of_day)
     }
 }
 
@@ -500,7 +500,7 @@ mod tests {
         AlertPolicy {
             min_alert_tier,
             hysteresis: Hysteresis::new(hysteresis).expect("valid hysteresis"),
-            quiet_hours: None,
+            quiet_hours: QuietSchedule::empty(),
             tz: chrono_tz::UTC,
         }
     }
@@ -833,12 +833,12 @@ mod tests {
     }
 
     #[test]
-    fn quiet_hours_same_day_overnight_and_dst_transitions() {
+    fn quiet_hours_same_day_overnight_multi_window_and_dst_transitions() {
         // Same-day window in Asia/Shanghai (UTC+8): 13:00-15:00 local = 05:00-07:00 UTC.
         let same_day = AlertPolicy {
             min_alert_tier: MinAlertTier::Usg,
             hysteresis: Hysteresis::default(),
-            quiet_hours: Some(QuietHours::parse("13:00-15:00").expect("valid")),
+            quiet_hours: QuietSchedule::parse_cli_values(["13:00-15:00"]).expect("valid"),
             tz: chrono_tz::Asia::Shanghai,
         };
         assert!(!same_day.is_quiet(utc(2026, 6, 1, 4, 59)));
@@ -846,27 +846,57 @@ mod tests {
         assert!(same_day.is_quiet(utc(2026, 6, 1, 6, 59)));
         assert!(!same_day.is_quiet(utc(2026, 6, 1, 7, 0)));
 
-        // Overnight window in Asia/Shanghai (UTC+8): 22:30-07:00 local = 14:30-23:00 UTC.
-        let overnight = AlertPolicy {
+        // Multiple windows in Asia/Shanghai (UTC+8):
+        // Overnight 22:30-07:00 (14:30-23:00 UTC) + Midday nap 12:30-14:00 (04:30-06:00 UTC).
+        let multi = AlertPolicy {
             min_alert_tier: MinAlertTier::Usg,
             hysteresis: Hysteresis::default(),
-            quiet_hours: Some(QuietHours::parse("22:30-07:00").expect("valid")),
+            quiet_hours: QuietSchedule::parse_cli_values(["22:30-07:00", "12:30-14:00"])
+                .expect("valid multi"),
             tz: chrono_tz::Asia::Shanghai,
         };
-        assert!(!overnight.is_quiet(utc(2026, 6, 1, 14, 29)));
-        assert!(overnight.is_quiet(utc(2026, 6, 1, 14, 30)));
-        assert!(overnight.is_quiet(utc(2026, 6, 1, 22, 59)));
-        assert!(!overnight.is_quiet(utc(2026, 6, 1, 23, 0)));
+        // Midday nap boundaries
+        assert!(!multi.is_quiet(utc(2026, 6, 1, 4, 29)));
+        assert!(multi.is_quiet(utc(2026, 6, 1, 4, 30)));
+        assert!(multi.is_quiet(utc(2026, 6, 1, 5, 59)));
+        assert!(!multi.is_quiet(utc(2026, 6, 1, 6, 0)));
+        // Overnight boundaries
+        assert!(!multi.is_quiet(utc(2026, 6, 1, 14, 29)));
+        assert!(multi.is_quiet(utc(2026, 6, 1, 14, 30)));
+        assert!(multi.is_quiet(utc(2026, 6, 1, 22, 59)));
+        assert!(!multi.is_quiet(utc(2026, 6, 1, 23, 0)));
 
-        // Suppresses transition inside quiet hours.
+        // Suppresses transition inside both windows, notifies outside both.
         assert_eq!(
             evaluate_transition(
                 NotifiedLevel::BelowThreshold,
                 AqiValue::new(180),
-                &overnight,
+                &multi,
+                utc(2026, 6, 1, 5, 0)
+            ),
+            TransitionDecision::SuppressQuietHours
+        );
+        assert_eq!(
+            evaluate_transition(
+                NotifiedLevel::BelowThreshold,
+                AqiValue::new(180),
+                &multi,
                 utc(2026, 6, 1, 15, 0)
             ),
             TransitionDecision::SuppressQuietHours
+        );
+        assert_eq!(
+            evaluate_transition(
+                NotifiedLevel::BelowThreshold,
+                AqiValue::new(180),
+                &multi,
+                utc(2026, 6, 1, 6, 0)
+            ),
+            TransitionDecision::Notify {
+                next: NotifiedLevel::Alerted(AlertTier::Unhealthy),
+                direction: AlertDirection::Worsened,
+                current_tier: AqiTier::Unhealthy,
+            }
         );
 
         // DST in America/Los_Angeles:
@@ -879,7 +909,7 @@ mod tests {
         let la_policy = AlertPolicy {
             min_alert_tier: MinAlertTier::Usg,
             hysteresis: Hysteresis::default(),
-            quiet_hours: Some(QuietHours::parse("22:00-07:00").expect("valid")),
+            quiet_hours: QuietSchedule::parse_cli_values(["22:00-07:00"]).expect("valid"),
             tz: chrono_tz::America::Los_Angeles,
         };
         assert!(!la_policy.is_quiet(utc(2026, 3, 8, 5, 59)));
@@ -970,7 +1000,7 @@ mod tests {
         aqi: u16,
         min_alert_tier: MinAlertTier,
         hysteresis: u16,
-        quiet_bounds: Option<(u16, u16)>,
+        quiet_bounds: &[(u16, u16)],
         tz: Tz,
         now_utc: DateTime<Utc>,
     ) -> TransitionDecision {
@@ -995,14 +1025,16 @@ mod tests {
             }
         };
 
-        if let Some((start_m, end_m)) = quiet_bounds {
+        if !quiet_bounds.is_empty() {
             let local = now_utc.with_timezone(&tz);
             let m = u16::try_from(local.hour() * 60 + local.minute()).expect("minute fits u16");
-            let is_quiet = if start_m < end_m {
-                m >= start_m && m < end_m
-            } else {
-                m >= start_m || m < end_m
-            };
+            let is_quiet = quiet_bounds.iter().any(|&(start_m, end_m)| {
+                if start_m < end_m {
+                    m >= start_m && m < end_m
+                } else {
+                    m >= start_m || m < end_m
+                }
+            });
             if is_quiet {
                 return TransitionDecision::SuppressQuietHours;
             }
@@ -1096,11 +1128,12 @@ mod tests {
         counts: &mut EventCounters,
         min_tier: MinAlertTier,
         hyst: u16,
-        quiet_spec: Option<(&str, (u16, u16))>,
+        quiet_spec: &[(&str, (u16, u16))],
         tz: Tz,
     ) {
-        let quiet_hours = quiet_spec.map(|(s, _)| QuietHours::parse(s).expect("valid"));
-        let quiet_bounds = quiet_spec.map(|(_, b)| b);
+        let quiet_hours = QuietSchedule::parse_cli_values(quiet_spec.iter().map(|(s, _)| *s))
+            .expect("valid schedule");
+        let quiet_bounds: Vec<(u16, u16)> = quiet_spec.iter().map(|(_, b)| *b).collect();
         let p = AlertPolicy {
             min_alert_tier: min_tier,
             hysteresis: Hysteresis::new(hyst).expect("valid"),
@@ -1131,7 +1164,7 @@ mod tests {
             let aqi_val = AqiValue::new(aqi);
 
             let actual = evaluate_transition(state, aqi_val, &p, now);
-            let expected = reference_oracle(state, aqi, min_tier, hyst, quiet_bounds, tz, now);
+            let expected = reference_oracle(state, aqi, min_tier, hyst, &quiet_bounds, tz, now);
             assert_eq!(
                 actual, expected,
                 "mismatch at state={state:?}, aqi={aqi}, min_tier={min_tier:?}, hyst={hyst}, now={now}"
@@ -1187,35 +1220,59 @@ mod tests {
         }
     }
 
+    type QuietSpec = (&'static str, (u16, u16));
+
+    struct DifferentialScenario {
+        min_tier: MinAlertTier,
+        hyst: u16,
+        quiet_spec: &'static [QuietSpec],
+        tz: Tz,
+    }
+
     #[test]
     fn differential_randomized_trace_matches_reference_oracle_and_hits_all_events() {
         let mut rng = XorShift64(0xA01C_CAFE_1234_5678);
         let mut counts = EventCounters::default();
 
         let configs = [
-            (
-                MinAlertTier::Usg,
-                10u16,
-                Some(("22:30-07:00", (22 * 60 + 30, 7 * 60))),
-                chrono_tz::Asia::Shanghai,
-            ),
-            (
-                MinAlertTier::Unhealthy,
-                15u16,
-                Some(("22:00-06:30", (22 * 60, 6 * 60 + 30))),
-                chrono_tz::America::Los_Angeles,
-            ),
-            (
-                MinAlertTier::VeryUnhealthy,
-                25u16,
-                Some(("13:00-15:00", (13 * 60, 15 * 60))),
-                chrono_tz::UTC,
-            ),
-            (MinAlertTier::Hazardous, 49u16, None, chrono_tz::UTC),
+            DifferentialScenario {
+                min_tier: MinAlertTier::Usg,
+                hyst: 10,
+                quiet_spec: &[
+                    ("22:30-07:00", (22 * 60 + 30, 7 * 60)),
+                    ("12:30-14:00", (12 * 60 + 30, 14 * 60)),
+                ],
+                tz: chrono_tz::Asia::Shanghai,
+            },
+            DifferentialScenario {
+                min_tier: MinAlertTier::Unhealthy,
+                hyst: 15,
+                quiet_spec: &[("22:00-06:30", (22 * 60, 6 * 60 + 30))],
+                tz: chrono_tz::America::Los_Angeles,
+            },
+            DifferentialScenario {
+                min_tier: MinAlertTier::VeryUnhealthy,
+                hyst: 25,
+                quiet_spec: &[("13:00-15:00", (13 * 60, 15 * 60))],
+                tz: chrono_tz::UTC,
+            },
+            DifferentialScenario {
+                min_tier: MinAlertTier::Hazardous,
+                hyst: 49,
+                quiet_spec: &[],
+                tz: chrono_tz::UTC,
+            },
         ];
 
-        for (min_tier, hyst, quiet_spec, tz) in configs {
-            run_differential_scenario(&mut rng, &mut counts, min_tier, hyst, quiet_spec, tz);
+        for scenario in configs {
+            run_differential_scenario(
+                &mut rng,
+                &mut counts,
+                scenario.min_tier,
+                scenario.hyst,
+                scenario.quiet_spec,
+                scenario.tz,
+            );
         }
 
         assert!(counts.worsened > 0, "expected Worsened events");

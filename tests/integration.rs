@@ -22,6 +22,7 @@ use url::Url;
 use aqi_pwa::aqicn::AqicnClient;
 use aqi_pwa::config::{
     AqicnLocation, AqicnToken, Hysteresis, LocationName, MinAlertTier, PollInterval, PublicUrl,
+    QuietSchedule,
 };
 use aqi_pwa::domain::{AlertPolicy, AlertTier, Clock, SystemClock};
 use aqi_pwa::http::{HttpAppState, build_router};
@@ -179,6 +180,24 @@ fn cli_fail_fast_exits_nonzero_on_invalid_flags_and_readonly_data_dir() {
         .expect("run bad_loc");
     assert!(!bad_loc.status.success());
 
+    // Combined quiet-hours covering full 24h day -> non-zero.
+    let full_day = Command::new(BIN_PATH)
+        .args([
+            "--aqicn-token",
+            "tok",
+            "--location",
+            "@1451",
+            "--public-url",
+            "https://aqi.example.com",
+            "--quiet-hours=00:00-12:00",
+            "--quiet-hours=12:00-00:00",
+            "--tz",
+            "UTC",
+        ])
+        .output()
+        .expect("run full_day");
+    assert!(!full_day.status.success());
+
     // Read-only --data-dir with pre-existing vapid.json and state.json -> non-zero.
     #[cfg(unix)]
     {
@@ -233,6 +252,9 @@ async fn binary_serves_http_on_tcp_and_exits_cleanly_on_sigterm() {
         "@1451",
         "--location-name",
         "测试之家",
+        "--quiet-hours=22:30-07:00,12:30-14:00",
+        "--tz",
+        "Asia/Shanghai",
         "--public-url",
         "https://aqi.example.com/",
         "--data-dir",
@@ -261,6 +283,10 @@ async fn binary_serves_http_on_tcp_and_exits_cleanly_on_sigterm() {
     assert_eq!(status_api, 200);
     let json: Value = serde_json::from_str(&body_api).expect("status json");
     assert_eq!(json["location_name"], "测试之家");
+    assert_eq!(
+        json["alert_config"]["quiet_hours"],
+        serde_json::json!(["22:30-07:00", "12:30-14:00"])
+    );
     assert!(json["vapid_public_key"].as_str().is_some_and(|s| !s.is_empty()));
 
     let exit = guard.terminate_and_wait(Duration::from_secs(5));
@@ -299,6 +325,7 @@ async fn binary_serves_unix_socket_with_mode_blocks_live_hijack_and_cleans_up_on
     loop {
         if let Ok((200, _, body)) = http_get_unix(&sock_path, "/api/status").await {
             let json: Value = serde_json::from_str(&body).expect("json");
+            assert_eq!(json["alert_config"]["quiet_hours"], serde_json::json!([]));
             assert!(json["vapid_public_key"].as_str().is_some_and(|s| !s.is_empty()));
             break;
         }
@@ -534,7 +561,7 @@ async fn start_app_instance(
             policy: AlertPolicy {
                 min_alert_tier: MinAlertTier::Usg,
                 hysteresis: Hysteresis::default(),
-                quiet_hours: None,
+                quiet_hours: QuietSchedule::empty(),
                 tz: chrono_tz::UTC,
             },
             poll_interval: PollInterval::parse("15m").expect("15m"),
