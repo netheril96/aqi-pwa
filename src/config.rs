@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use chrono_tz::Tz;
 use clap::Parser;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
@@ -542,7 +543,10 @@ impl PollInterval {
 }
 
 /// Minimum US EPA AQI alert tier threshold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum MinAlertTier {
     /// AQI `>= 101` (轻度污染 / Unhealthy for Sensitive Groups).
     #[default]

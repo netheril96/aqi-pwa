@@ -7,8 +7,10 @@ description = "Personal Simplified Chinese AQI PWA and iOS Declarative Web Push 
 publish = false
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 chrono-tz = "0.10"
 clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 url = "2"
 
