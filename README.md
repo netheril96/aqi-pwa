@@ -38,11 +38,13 @@ A self-contained Rust backend and embedded Simplified Chinese (简体中文) Pro
 
 ## Build with Podman
 
-Build the multi-stage image (non-root `UID 10001`, `debian:trixie-slim` runtime) within a 4 GB memory limit:
+Build the multi-stage image (non-root `UID 10001`, `debian:trixie-slim` runtime) with intermediate layer caching and persistent named Cargo/apt cache mounts within a 4 GB memory limit:
 
 ```bash
-podman build --memory=4g -t aqi-pwa:local .
+podman build --layers --memory=4g -t aqi-pwa:local .
 ```
+
+To reclaim persistent build cache space later, run `podman image prune --build-cache`.
 
 ## Run with Podman
 
@@ -90,7 +92,7 @@ A ready-to-use Quadlet unit is provided at `quadlet/aqi-pwa.container` (hardened
 
 1. Build the image locally:
    ```bash
-   podman build --memory=4g -t aqi-pwa:local .
+   podman build --layers --memory=4g -t aqi-pwa:local .
    ```
 2. Copy `quadlet/aqi-pwa.container` to your Quadlet directory and edit the `Exec=` CLI flags (`--aqicn-token`, `--location`, `--public-url`, `--tz`, and TCP vs. Unix socket):
    - Rootless user service: `~/.config/containers/systemd/aqi-pwa.container`
@@ -105,7 +107,7 @@ A ready-to-use Quadlet unit is provided at `quadlet/aqi-pwa.container` (hardened
 
 ## Portainer Deployment
 
-1. Build `aqi-pwa:local` on the target host with `podman build --memory=4g -t aqi-pwa:local .` (or push to your private registry and update `image:` in `compose.yaml`).
+1. Build `aqi-pwa:local` on the target host with `podman build --layers --memory=4g -t aqi-pwa:local .` (or push to your private registry and update `image:` in `compose.yaml`).
 2. Paste `compose.yaml` into a new Portainer Stack, replacing `--aqicn-token`, `--location`, `--public-url`, and `--tz` with your values.
 3. Point your mTLS-terminating reverse proxy (Caddy / Nginx / Traefik) to the container's TCP port or shared Unix domain socket volume. No host timezone mounts are required.
 
