@@ -1,0 +1,52 @@
+[Unit]
+Description=Home Air Quality PWA (aqi-pwa)
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=localhost/aqi-pwa:local
+ContainerName=aqi-pwa
+DropCapability=ALL
+NoNewPrivileges=true
+ReadOnly=true
+PidsLimit=256
+
+# Persistent VAPID keys and push subscriptions (named volume preserves 10001:10001 ownership)
+Volume=aqi-pwa-data:/data
+
+# Default: TCP on loopback (for a host reverse proxy)
+PublishPort=127.0.0.1:8080:8080
+
+# Unix domain socket alternative (comment out PublishPort above and uncomment one option below):
+# Option A — Shared Podman named volume between containers (preserves 10001:10001 ownership):
+# Volume=aqi-pwa-socket:/run/aqi
+#
+# Option B — Host runtime bind mount for a host reverse proxy (maps host UID to container 10001):
+# UserNS=keep-id:uid=10001,gid=10001
+# Volume=%t/aqi-pwa:/run/aqi:Z
+
+# Strictly CLI-only flags (no environment variables; --tz uses embedded chrono-tz database)
+Exec=--aqicn-token=REPLACE_WITH_YOUR_AQICN_TOKEN \
+  --location=@1451 \
+  --location-name=家 \
+  --poll-interval=15m \
+  --min-alert-tier=101 \
+  --hysteresis=10 \
+  --quiet-hours=22:30-07:00 \
+  --tz=Asia/Shanghai \
+  --public-url=https://aqi.example.com/ \
+  --data-dir=/data \
+  --listen=0.0.0.0:8080
+# For Unix socket mode, replace --listen above with:
+#   --listen=unix:/run/aqi/aqi.sock --unix-socket-mode=0666
+
+[Service]
+# Uncomment for Unix socket Option B (host runtime bind mount):
+# ExecStartPre=/usr/bin/mkdir -p %t/aqi-pwa
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=60
+MemoryMax=256M
+
+[Install]
+WantedBy=default.target

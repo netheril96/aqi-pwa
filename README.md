@@ -84,6 +84,25 @@ podman run -d --name aqi-pwa \
   --unix-socket-mode=0666
 ```
 
+## Podman Quadlet (systemd)
+
+A ready-to-use Quadlet unit is provided at `quadlet/aqi-pwa.container` (hardened with `DropCapability=ALL`, `NoNewPrivileges=true`, and `ReadOnly=true`).
+
+1. Build the image locally:
+   ```bash
+   podman build --memory=4g -t aqi-pwa:local .
+   ```
+2. Copy `quadlet/aqi-pwa.container` to your Quadlet directory and edit the `Exec=` CLI flags (`--aqicn-token`, `--location`, `--public-url`, `--tz`, and TCP vs. Unix socket):
+   - Rootless user service: `~/.config/containers/systemd/aqi-pwa.container`
+   - System service: `/etc/containers/systemd/aqi-pwa.container`
+3. Reload systemd and start the service (rootless example):
+   ```bash
+   systemctl --user daemon-reload
+   systemctl --user start aqi-pwa.service
+   systemctl --user status aqi-pwa.service
+   ```
+   For system-wide installation, omit `--user` (and change `WantedBy=default.target` to `WantedBy=multi-user.target` if preferred).
+
 ## Portainer Deployment
 
 1. Build `aqi-pwa:local` on the target host with `podman build --memory=4g -t aqi-pwa:local .` (or push to your private registry and update `image:` in `compose.yaml`).

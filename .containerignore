@@ -13,6 +13,7 @@ vapid.json
 # Non-build files
 /README.md
 /compose.yaml
+/quadlet
 /tests
 
 # Editor & OS files
