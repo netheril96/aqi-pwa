@@ -1,0 +1,39 @@
+# Portainer / Podman Compose stack for aqi-pwa
+#
+# All configuration is strictly CLI-only (no environment variables).
+# No host /etc/localtime or /usr/share/zoneinfo mount is required because --tz
+# evaluates quiet hours against the embedded chrono-tz IANA timezone database.
+#
+# Run behind an mTLS-terminating reverse proxy (e.g., Caddy / Nginx / Traefik).
+
+services:
+  aqi-pwa:
+    image: aqi-pwa:local
+    container_name: aqi-pwa
+    restart: unless-stopped
+    command:
+      - "--aqicn-token=REPLACE_WITH_YOUR_AQICN_TOKEN"
+      - "--location=@1451"
+      - "--location-name=家"
+      - "--poll-interval=15m"
+      - "--min-alert-tier=101"
+      - "--hysteresis=10"
+      - "--quiet-hours=22:30-07:00"
+      - "--tz=Asia/Shanghai"
+      - "--public-url=https://aqi.example.com/"
+      - "--data-dir=/data"
+      - "--listen=0.0.0.0:8080"
+      # Unix domain socket alternative (replace --listen above and mount a shared socket volume):
+      # - "--listen=unix:/run/aqi/aqi.sock"
+      # - "--unix-socket-mode=0666"
+    # Publish only to loopback if your reverse proxy runs on the host, or omit `ports:`
+    # when reverse proxy shares a container network or Unix domain socket volume.
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - aqi_data:/data
+      # - aqi_socket:/run/aqi
+
+volumes:
+  aqi_data:
+  # aqi_socket:

@@ -1,0 +1,24 @@
+# Build artifacts & VCS
+/target
+/.git
+/.gitignore
+
+# Local runtime & test data
+/data
+/test-data
+*.sock
+state.json
+vapid.json
+
+# Non-build files
+/README.md
+/compose.yaml
+/tests
+
+# Editor & OS files
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
