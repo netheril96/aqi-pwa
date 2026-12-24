@@ -21,8 +21,7 @@ PublishPort=127.0.0.1:8080:8080
 # Option A — Shared Podman named volume between containers (preserves 10001:10001 ownership):
 # Volume=aqi-pwa-socket:/run/aqi
 #
-# Option B — Host runtime bind mount for a host reverse proxy (maps host UID to container 10001):
-# UserNS=keep-id:uid=10001,gid=10001
+# Option B — Host runtime bind mount for a host reverse proxy:
 # Volume=%t/aqi-pwa:/run/aqi:Z
 
 # Strictly CLI-only flags (no environment variables; --tz uses embedded chrono-tz database)
