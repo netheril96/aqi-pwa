@@ -347,20 +347,44 @@ impl PollerInner {
 
         let (prev_level, subscriptions) = self.state.snapshot_for_poll().await;
         let decision = evaluate_transition(prev_level, reading.aqi, &self.config.policy, attempt_at);
+        let reading_tier = AqiTier::from_aqi(reading.aqi);
 
         match decision {
             TransitionDecision::SuppressQuietHours => {
-                tracing::debug!(
+                tracing::info!(
                     aqi = reading.aqi.value(),
-                    "alert transition suppressed during quiet hours"
+                    tier = reading_tier.code(),
+                    prev_level = ?prev_level,
+                    decision = "suppress_quiet_hours",
+                    subscribers = subscriptions.len(),
+                    "AQICN poll completed"
                 );
             }
-            TransitionDecision::NoChange => {}
+            TransitionDecision::NoChange => {
+                tracing::info!(
+                    aqi = reading.aqi.value(),
+                    tier = reading_tier.code(),
+                    prev_level = ?prev_level,
+                    decision = "no_change",
+                    subscribers = subscriptions.len(),
+                    "AQICN poll completed"
+                );
+            }
             TransitionDecision::Notify {
                 next,
                 direction,
                 current_tier,
             } => {
+                tracing::info!(
+                    aqi = reading.aqi.value(),
+                    tier = current_tier.code(),
+                    prev_level = ?prev_level,
+                    next_level = ?next,
+                    direction = ?direction,
+                    decision = "notify",
+                    subscribers = subscriptions.len(),
+                    "AQICN poll completed"
+                );
                 self.dispatch_and_persist(&reading, subscriptions, next, direction, current_tier)
                     .await;
             }
@@ -378,6 +402,10 @@ impl PollerInner {
         current_tier: AqiTier,
     ) {
         if subscriptions.is_empty() {
+            tracing::info!(
+                next_level = ?next,
+                "no subscribers registered; updated notified level without sending push"
+            );
             match self.state.apply_poll_outcome(Some(next), &[]).await {
                 Ok(()) => {
                     self.latest.write().await.last_notified_level = next;
@@ -450,6 +478,14 @@ impl PollerInner {
         } else {
             Some(next)
         };
+
+        tracing::info!(
+            delivered,
+            pruned_gone = gone.len(),
+            transient_errors,
+            next_level = ?next_to_persist,
+            "push alert fan-out finished"
+        );
 
         match self.state.apply_poll_outcome(next_to_persist, &gone).await {
             Ok(()) => {
